@@ -1,0 +1,145 @@
+name: Riftn Xbox device trial
+
+on:
+  push:
+    branches: [checks/xbox-trial-241bfbae1e]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbox-trial-241bfbae1e
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Riftn/dehub-xbox-app' && !github.event.repository.private && github.actor == 'maldoteth' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      XBOX_REVISION: 241bfbae1e31797e6193a043627fd1b976158d2e
+      XBOX_TREE: 117e3a83d69a05ca0372a7c367bb0f9e936ddfea
+    steps:
+      - name: Verify the public Xbox pull request
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'https://git.riftn.com/api/v1/repos/RiftnApps/xbox'
+          $metadata = Invoke-RestMethod -Uri $repo -MaximumRedirection 0
+          if ($metadata.private -ne $false -or $metadata.full_name -cne 'RiftnApps/xbox') { throw 'Expected public Xbox source' }
+          $pr = Invoke-RestMethod -Uri "$repo/pulls/1" -MaximumRedirection 0
+          if ($pr.user.login -cne 'maldoteth' -or $pr.head.sha -cne $env:XBOX_REVISION -or
+              $pr.head.repo.full_name -cne 'RiftnApps/xbox' -or $pr.state -ne 'open' -or
+              $pr.base.ref -cne 'main' -or $pr.base.sha -cne '3ba357284fb2b7c2200d59c71e8ec1cdd8d48af9') {
+            throw 'The PR changed'
+          }
+          git init -q source
+          if ($LASTEXITCODE) { throw 'Cannot create checkout' }
+          Set-Location source
+          git -c http.followRedirects=false fetch --depth=1 --no-tags https://git.riftn.com/RiftnApps/xbox.git refs/pull/1/head
+          if ($LASTEXITCODE) { throw 'Cannot fetch the public PR' }
+          if ((git rev-parse FETCH_HEAD) -cne $env:XBOX_REVISION -or
+              (git rev-parse 'FETCH_HEAD^{tree}') -cne $env:XBOX_TREE) { throw 'Input mismatch' }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'Cannot check out expected source' }
+          Write-Output "Verified $env:XBOX_REVISION tree $env:XBOX_TREE"
+      - name: Test controller input and check the unsigned Xbox package
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Workload.Universal -property installationPath
+          if (!$install) { throw 'Hosted image lacks the UWP workload' }
+          $env:PATH = (Join-Path $install 'MSBuild\Current\Bin') + ';' + $env:PATH
+          ./checks/Verify.ps1 -Revision $env:XBOX_REVISION
+      - name: Sign and inspect the development copy
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $inputFiles = @(Get-ChildItem -LiteralPath AppPackages -Recurse -File -Filter 'Riftn.Xbox_0.1.0.0_x64.msix')
+          if ($inputFiles.Count -ne 1) { throw 'Expected a single x64 device build' }
+          $tool = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+          if (!(Test-Path -LiteralPath $tool -PathType Leaf)) { throw 'Missing Windows SDK signing tool' }
+          $out = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'device-trial')
+          $app = Copy-Item -LiteralPath $inputFiles[0].FullName -Destination $out.FullName -PassThru
+          function Read-PackageManifest([string]$Path) {
+            $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+            try {
+              $reader = [IO.StreamReader]::new($archive.GetEntry('AppxManifest.xml').Open())
+              try { return [xml]($reader.ReadToEnd()) } finally { $reader.Dispose() }
+            } finally { $archive.Dispose() }
+          }
+          $manifest = Read-PackageManifest $app.FullName
+          if ($manifest.Package.Identity.GetAttribute('Publisher') -cne 'CN=Riftn' -or
+              $manifest.Package.Identity.GetAttribute('Name') -cne 'Riftn.Xbox.Dev') { throw 'Expected the trial identity' }
+          $requirements = @($manifest.SelectNodes("//*[local-name()='PackageDependency']"))
+          $deps = Join-Path $app.DirectoryName 'Dependencies'
+          foreach ($item in $requirements) {
+            $name = $item.GetAttribute('Name')
+            if ($name -notmatch '^Microsoft\.[A-Za-z0-9.]+$') { throw "Unknown dependency $name" }
+            $match = $null
+            foreach ($candidate in Get-ChildItem -LiteralPath $inputFiles[0].DirectoryName -File -Recurse) {
+              if ($candidate.Extension -notin @('.appx','.msix') -or $candidate.FullName -notmatch '[\\/]Dependencies[\\/]') { continue }
+              $dep = (Read-PackageManifest $candidate.FullName).Package.Identity
+              if ($dep.GetAttribute('Name') -cne $name -or $dep.GetAttribute('ProcessorArchitecture') -notin @('x64','neutral')) { continue }
+              if ($dep.GetAttribute('Publisher') -cne $item.GetAttribute('Publisher') -or
+                  [version]$dep.GetAttribute('Version') -lt [version]$item.GetAttribute('MinVersion')) { continue }
+              & $tool verify /pa $candidate.FullName
+              if ($LASTEXITCODE) { throw "Unverified dependency $name" }
+              $match = $candidate
+              break
+            }
+            if (!$match) { throw "Missing $name for x64" }
+            if (!(Test-Path -LiteralPath $deps)) { New-Item -ItemType Directory -Path $deps | Out-Null }
+            Copy-Item -LiteralPath $match.FullName -Destination $deps
+          }
+          $options = @{
+            Type = 'Custom'
+            Subject = 'CN=Riftn'
+            CertStoreLocation = 'Cert:\CurrentUser\My'
+            KeyExportPolicy = 'NonExportable'
+            KeyUsage = 'DigitalSignature'
+            KeyAlgorithm = 'RSA'
+            KeyLength = 2048
+            HashAlgorithm = 'SHA256'
+            NotAfter = (Get-Date).AddDays(14)
+            TextExtension = @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}')
+          }
+          $cert = New-SelfSignedCertificate @options
+          try {
+            & $tool sign /fd SHA256 /sha1 $cert.Thumbprint $app.FullName
+            if ($LASTEXITCODE) { throw 'Device signing failed' }
+            $archive = [IO.Compression.ZipFile]::OpenRead($app.FullName)
+            try {
+              $stream = $archive.GetEntry('AppxSignature.p7x').Open()
+              $buffer = [IO.MemoryStream]::new()
+              try { $stream.CopyTo($buffer); $raw = $buffer.ToArray() } finally { $stream.Dispose(); $buffer.Dispose() }
+            } finally { $archive.Dispose() }
+            if ([Text.Encoding]::ASCII.GetString($raw,0,4) -cne 'PKCX') { throw 'Missing package signature' }
+            $signed = [System.Security.Cryptography.Pkcs.SignedCms]::new()
+            $signed.Decode([byte[]]$raw[4..($raw.Length-1)])
+            $signed.CheckSignature($true)
+            if ($signed.SignerInfos.Count -ne 1 -or $signed.SignerInfos[0].Certificate.Thumbprint -cne $cert.Thumbprint) { throw 'Unexpected signer' }
+            Export-Certificate -Cert $cert -FilePath (Join-Path $out.FullName 'Riftn.Trial.cer') -Type CERT | Out-Null
+            Write-Output "Trial certificate $($cert.Thumbprint) expires $($cert.NotAfter.ToUniversalTime().ToString('u'))"
+          } finally {
+            Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $cert.Thumbprint) -DeleteKey -ErrorAction Stop
+          }
+          $sums = foreach ($file in Get-ChildItem -LiteralPath $out.FullName -Recurse -File) {
+            if ($file.Extension -notin @('.appx','.msix','.cer')) { throw 'Unexpected output' }
+            $relative = [IO.Path]::GetRelativePath($out.FullName,$file.FullName)
+            "$((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)  $relative"
+          }
+          $sums | Set-Content -LiteralPath (Join-Path $out.FullName 'SHA256SUMS.txt') -Encoding ascii
+          Write-Output $sums
+      - name: Retain the trial package and public certificate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Riftn-Xbox-device-241bfbae1e
+          path: device-trial/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
