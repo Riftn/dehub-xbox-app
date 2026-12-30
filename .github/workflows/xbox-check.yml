@@ -2,13 +2,13 @@ name: Check Riftn Xbox PR 1
 
 on:
   push:
-    branches: [checks/xbox-pr1-b147cbcd9c]
+    branches: [checks/xbox-pr1-241bfbae1e]
 
 permissions:
   contents: read
 
 concurrency:
-  group: xbox-pr1-b147cbcd9c
+  group: xbox-pr1-241bfbae1e
   cancel-in-progress: false
 
 jobs:
@@ -17,8 +17,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 25
     env:
-      XBOX_REVISION: b147cbcd9c34dffe87c0ae2a2e7baa0c299f5181
-      XBOX_TREE: 4bda83f95f9638c4808db34307f58d5f24dbef75
+      XBOX_REVISION: 241bfbae1e31797e6193a043627fd1b976158d2e
+      XBOX_TREE: 117e3a83d69a05ca0372a7c367bb0f9e936ddfea
     steps:
       - name: Verify the public Xbox pull request
         shell: pwsh
