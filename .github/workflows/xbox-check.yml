@@ -1,0 +1,55 @@
+name: Check Riftn Xbox PR 2
+
+on:
+  push:
+    branches: [checks/xbox-pr2-1ce9b595c1]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xbox-pr2-1ce9b595c1
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Riftn/dehub-xbox-app' && !github.event.repository.private && github.actor == 'maldoteth' && github.run_attempt == 1
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      XBOX_REVISION: 1ce9b595c1167c1769a01308cdc0175bca1ca73d
+      XBOX_TREE: f5c767ecb22df83b147f29f229ed89a5b0ac6933
+    steps:
+      - name: Verify the public Xbox pull request
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = 'https://git.riftn.com/api/v1/repos/RiftnApps/xbox'
+          $metadata = Invoke-RestMethod -Uri $repo -MaximumRedirection 0
+          if ($metadata.private -ne $false -or $metadata.full_name -cne 'RiftnApps/xbox') { throw 'Expected public Xbox source' }
+          $pr = Invoke-RestMethod -Uri "$repo/pulls/2" -MaximumRedirection 0
+          if ($pr.user.login -cne 'maldoteth' -or $pr.head.sha -cne $env:XBOX_REVISION -or
+              $pr.head.repo.full_name -cne 'RiftnApps/xbox' -or $pr.state -ne 'open' -or
+              $pr.base.ref -cne 'main' -or $pr.base.sha -cne '31874dcbfafc15f1e57fce498c277224782c9a83') {
+            throw 'The PR changed'
+          }
+          git init -q source
+          if ($LASTEXITCODE) { throw 'Cannot create checkout' }
+          Set-Location source
+          git -c http.followRedirects=false fetch --depth=1 --no-tags https://git.riftn.com/RiftnApps/xbox.git refs/pull/2/head
+          if ($LASTEXITCODE) { throw 'Cannot fetch the public PR' }
+          if ((git rev-parse FETCH_HEAD) -cne $env:XBOX_REVISION -or
+              (git rev-parse 'FETCH_HEAD^{tree}') -cne $env:XBOX_TREE) { throw 'Input mismatch' }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'Cannot check out expected source' }
+          Write-Output "Verified $env:XBOX_REVISION tree $env:XBOX_TREE"
+      - name: Test controller input and check the unsigned Xbox package
+        shell: pwsh
+        working-directory: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Workload.Universal -property installationPath
+          if (!$install) { throw 'Hosted image lacks the UWP workload' }
+          $env:PATH = (Join-Path $install 'MSBuild\Current\Bin') + ';' + $env:PATH
+          ./checks/Verify.ps1 -Revision $env:XBOX_REVISION
